@@ -1667,6 +1667,7 @@ mod tests {
             negotiated: InitFlags::FUSE_FLOCK_LOCKS,
             kernel_capabilities: InitFlags::FUSE_FLOCK_LOCKS,
             kernel_abi: None,
+            spin: std::time::Duration::ZERO,
         };
         request::RequestWithSender::new(se.ch.sender(), &request.0, se.negotiated)
             .unwrap()

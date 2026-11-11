@@ -755,6 +755,7 @@ mod test {
             negotiated: InitFlags::empty(),
             kernel_capabilities: InitFlags::empty(),
             kernel_abi: None,
+            spin: std::time::Duration::ZERO,
         };
 
         // The kernel numbers an interrupt after the request it interrupts, with the low bit set
