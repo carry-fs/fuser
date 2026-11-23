@@ -34,7 +34,6 @@ use nix::fcntl::OFlag;
 use nix::fcntl::fcntl;
 use nix::sys::socket::ControlMessageOwned;
 use nix::sys::socket::MsgFlags;
-use nix::sys::socket::SockaddrStorage;
 use nix::sys::socket::recvmsg;
 
 use crate::SessionACL;
@@ -107,14 +106,31 @@ fn fuse_mount_pure(
     acl: SessionACL,
 ) -> Result<(DevFuse, Option<UnixStream>), io::Error> {
     if options.contains(&MountOption::AutoUnmount) {
-        // Auto unmount is only supported via fusermount
-        return fuse_mount_fusermount(mountpoint, options, acl);
+        // Auto unmount is only supported via fusermount. A plain mount may not need a helper at
+        // all, so say which option required one
+        return fuse_mount_fusermount(mountpoint, options, acl).map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                Error::new(
+                    ErrorKind::NotFound,
+                    format!(
+                        "MountOption::AutoUnmount needs a FUSE mount helper, and mounting \
+                         without it does not: {e}"
+                    ),
+                )
+            } else {
+                e
+            }
+        });
     }
 
-    // The direct mount path is currently implemented only for Linux and macOS.
+    // The direct mount path is currently implemented only for Linux, Android and macOS.
     // Other supported Unix targets (such as the BSDs) rely on the setuid
     // mount helper, which mirrors libfuse's approach.
-    if cfg!(target_os = "linux") || cfg!(target_os = "macos") {
+    if cfg!(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos"
+    )) {
         let res = fuse_mount_sys(mountpoint, options, acl)?;
         match res {
             Some(file) => return Ok((file, None)),
@@ -177,8 +193,10 @@ fn receive_fusermount_message(socket: &UnixStream) -> Result<DevFuse, Error> {
     let mut iov = [IoSliceMut::new(&mut io_vec_buf)];
     let mut cmsg_buffer = nix::cmsg_space!(RawFd);
 
+    // A connected socket carries no peer address. Asking nix for one makes it read the
+    // address family of storage the kernel never wrote
     let msg = loop {
-        match recvmsg::<SockaddrStorage>(
+        match recvmsg::<()>(
             socket.as_raw_fd(),
             &mut iov,
             Some(&mut cmsg_buffer),
@@ -372,7 +390,7 @@ fn fuse_mount_mount_fusefs(
 }
 
 // If returned option is none. Then fusermount binary should be tried
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 fn fuse_mount_sys(
     mountpoint: &OsStr,
     options: &[MountOption],
@@ -416,14 +434,14 @@ fn fuse_mount_sys(
         mount_options.push_str(acl_option);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let mut flags = nix::mount::MsFlags::empty();
     #[cfg(target_os = "macos")]
     let mut flags = nix::mount::MntFlags::empty();
 
     if !options.contains(&MountOption::Dev) {
         // Default to nodev
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             flags |= nix::mount::MsFlags::MS_NODEV;
         }
@@ -434,7 +452,7 @@ fn fuse_mount_sys(
     }
     if !options.contains(&MountOption::Suid) {
         // Default to nosuid
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             flags |= nix::mount::MsFlags::MS_NOSUID;
         }
@@ -465,7 +483,7 @@ fn fuse_mount_sys(
         source = name;
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let result = nix::mount::mount(
         Some(source),
         mountpoint,
@@ -488,11 +506,55 @@ fn fuse_mount_sys(
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 fn fuse_mount_sys(
     _mountpoint: &OsStr,
     _options: &[MountOption],
     _acl: SessionACL,
 ) -> Result<Option<DevFuse>, Error> {
     Ok(None)
+}
+
+#[cfg(test)]
+mod test {
+    use std::io::ErrorKind;
+    use std::io::IoSlice;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::net::UnixStream;
+
+    use nix::sys::socket::ControlMessage;
+    use nix::sys::socket::MsgFlags;
+    use nix::sys::socket::sendmsg;
+
+    use super::receive_fusermount_message;
+
+    /// Mirrors what fusermount sends: one byte of payload with the fd in SCM_RIGHTS
+    #[test]
+    fn receives_fd_from_fusermount() {
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let file = tempfile::tempfile().unwrap();
+        let fds = [file.as_raw_fd()];
+        sendmsg::<()>(
+            sender.as_raw_fd(),
+            &[IoSlice::new(&[0])],
+            &[ControlMessage::ScmRights(&fds)],
+            MsgFlags::empty(),
+            None,
+        )
+        .unwrap();
+
+        let received = receive_fusermount_message(&receiver).unwrap();
+        let sent = file.metadata().unwrap();
+        let received = received.0.metadata().unwrap();
+        assert_eq!((received.dev(), received.ino()), (sent.dev(), sent.ino()));
+    }
+
+    #[test]
+    fn eof_from_fusermount() {
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        drop(sender);
+        let err = receive_fusermount_message(&receiver).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+    }
 }

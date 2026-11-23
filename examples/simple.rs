@@ -227,7 +227,6 @@ enum FileKind {
     File,
     Directory,
     Symlink,
-    // Appended, so the ordinals of the three above survive in already-written inodes
     CharDevice,
     BlockDevice,
     NamedPipe,
@@ -309,7 +308,7 @@ fn clear_suid_sgid(attr: &mut InodeAttributes, req: &Request, privilege: Privile
 
     let sgid_exec = attr.mode & (libc::S_ISGID | libc::S_IXGRP) as u16
         == (libc::S_ISGID | libc::S_IXGRP) as u16;
-    let outside_group = privilege.lacks_fsetid(req) && caller_outside_group(req, attr.gid);
+    let outside_group = privilege.lacks_fsetid(req, attr) && caller_outside_group(req, attr.gid);
     if sgid_exec || outside_group {
         attr.mode &= !libc::S_ISGID as u16;
     }
@@ -328,10 +327,10 @@ enum Privilege {
 }
 
 impl Privilege {
-    fn lacks_fsetid(&self, req: &Request) -> bool {
+    fn lacks_fsetid(&self, req: &Request, attr: &InodeAttributes) -> bool {
         match self {
             Privilege::KnownLacking => true,
-            Privilege::Unknown => !has_fsetid(req.pid(), req.uid()),
+            Privilege::Unknown => !has_fsetid(req, attr),
         }
     }
 }
@@ -356,7 +355,7 @@ fn clear_file_capabilities(attr: &mut InodeAttributes) {
 /// Call this only when a killpriv capability was negotiated: without one the kernel still
 /// removes privileges itself, and clearing here as well would strip bits it had decided to keep
 fn clear_privileges_unprompted(attr: &mut InodeAttributes, req: &Request) {
-    if !has_fsetid(req.pid(), req.uid()) {
+    if !has_fsetid(req, attr) {
         // The capability set has just answered the question, so do not read it a second time
         clear_suid_sgid(attr, req, Privilege::KnownLacking);
     }
@@ -573,6 +572,50 @@ impl From<InodeAttributes> for fuser::FileAttr {
     }
 }
 
+/// Parse a record read for `inode`. One that does not parse - written by a version of this
+/// example with a different layout, such as one from before it stored records with MessagePack
+/// - is reported as EIO rather than taken down the filesystem with it
+fn read_record<T: for<'de> Deserialize<'de>>(file: File, inode: INodeNo) -> Result<T, Errno> {
+    rmp_serde::from_read(file).map_err(|error| {
+        error!("Unreadable record for inode {inode}: {error}");
+        Errno::EIO
+    })
+}
+
+/// Tells apart the temporary files of concurrent [`write_record`] calls
+static NEXT_RECORD_WRITE: AtomicU64 = AtomicU64::new(0);
+
+/// Store `value` at `path` by writing it to a temporary file and renaming that into place.
+///
+/// A reader then finds either the old record or the new one. Rewriting the file in place would
+/// let a concurrent reader find it truncated and fail to parse it, and a write that fails part
+/// way would leave it truncated for good.
+///
+/// The exception is a backing store with no room for the second copy that replacing takes,
+/// where the record is rewritten in place instead. It usually fits where the old one was, and
+/// refusing would leave a full filesystem with no way to free space, since even deleting a file
+/// first updates its parent's record
+fn write_record(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(
+        ".{}.tmp",
+        NEXT_RECORD_WRITE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let temporary = path.with_file_name(name);
+    // Encoded up front, so that a failure to store it surfaces as the OS error it is
+    let encoded = rmp_serde::to_vec(value).map_err(io::Error::other)?;
+    let Err(error) = fs::write(&temporary, &encoded).and_then(|()| fs::rename(&temporary, path))
+    else {
+        return Ok(());
+    };
+    let _ = fs::remove_file(&temporary);
+    if matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
+        fs::write(path, &encoded)
+    } else {
+        Err(error)
+    }
+}
+
 // Stores inode metadata data in "$data_dir/inodes" and file contents in "$data_dir/contents"
 // Directory data is stored in the file's contents, as a serialized DirectoryDescriptor
 struct SimpleFS {
@@ -616,13 +659,7 @@ impl SimpleFS {
             _ => INodeNo::ROOT,
         };
 
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .unwrap();
-        rmp_serde::encode::write(&mut file, &(current_inode.0 + 1)).unwrap();
+        write_record(&path, &(current_inode.0 + 1)).unwrap();
 
         INodeNo(current_inode.0 + 1)
     }
@@ -700,7 +737,7 @@ impl SimpleFS {
             .join("contents")
             .join(inode.to_string());
         match File::open(path) {
-            Ok(file) => Ok(rmp_serde::from_read(file).unwrap()),
+            Ok(file) => read_record(file, inode),
             _ => Err(Errno::ENOENT),
         }
     }
@@ -709,13 +746,7 @@ impl SimpleFS {
         let path = Path::new(&self.data_dir)
             .join("contents")
             .join(inode.to_string());
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)
-            .unwrap();
-        rmp_serde::encode::write(&mut file, &entries).unwrap();
+        write_record(&path, entries).unwrap();
     }
 
     fn get_inode(&self, inode: INodeNo) -> Result<InodeAttributes, Errno> {
@@ -723,7 +754,7 @@ impl SimpleFS {
             .join("inodes")
             .join(inode.to_string());
         match File::open(path) {
-            Ok(file) => Ok(rmp_serde::from_read(file).unwrap()),
+            Ok(file) => read_record(file, inode),
             _ => Err(Errno::ENOENT),
         }
     }
@@ -758,21 +789,65 @@ impl SimpleFS {
             || attrs.last_accessed.0 < a_day_ago
         {
             attrs.last_accessed = now;
-            self.write_inode(attrs);
+            // A read that succeeded is not failed for want of recording it, as on a backing
+            // store that has filled up or gone read-only
+            if let Err(error) = self.try_write_inode(attrs) {
+                warn!("Not recording the access to inode {}: {error}", attrs.inode);
+            }
         }
     }
 
     fn write_inode(&self, inode: &InodeAttributes) {
+        self.try_write_inode(inode).unwrap();
+    }
+
+    /// Set each directory's link count from what it holds: 2, for its "." and its entry in
+    /// its parent, plus one for the ".." of each subdirectory.
+    ///
+    /// Earlier versions of this example stored 2 for every directory. Decrementing such a
+    /// count could reach 0 while the directory is still linked, which frees it and its
+    /// contents. A directory already at 0 has been removed and is kept only until its last
+    /// handle closes, so it is left alone
+    fn reconcile_directory_link_counts(&self) -> io::Result<()> {
+        for entry in fs::read_dir(Path::new(&self.data_dir).join("inodes"))? {
+            let name = entry?.file_name();
+            let Some(inode) = name.to_str().and_then(|name| name.parse().ok()) else {
+                continue;
+            };
+            let inode = INodeNo(inode);
+            let Ok(mut attrs) = self.get_inode(inode) else {
+                continue;
+            };
+            if attrs.kind != FileKind::Directory || attrs.hardlinks == 0 {
+                continue;
+            }
+            let Ok(entries) = self.get_directory_content(inode) else {
+                continue;
+            };
+            let subdirectories = entries
+                .iter()
+                .filter(|(name, (_, kind))| {
+                    *kind == FileKind::Directory
+                        && name.as_slice() != b"."
+                        && name.as_slice() != b".."
+                })
+                .count();
+            let hardlinks = u32::try_from(subdirectories)
+                .unwrap_or(u32::MAX)
+                .saturating_add(2);
+            if attrs.hardlinks != hardlinks {
+                attrs.hardlinks = hardlinks;
+                self.try_write_inode(&attrs)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn try_write_inode(&self, inode: &InodeAttributes) -> io::Result<()> {
         let path = Path::new(&self.data_dir)
             .join("inodes")
             .join(inode.inode.to_string());
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)
-            .unwrap();
-        rmp_serde::encode::write(&mut file, inode).unwrap();
+        write_record(&path, inode)
     }
 
     /// Drops one open handle and reclaims the inode if that was the last thing keeping it.
@@ -782,7 +857,14 @@ impl SimpleFS {
     /// its last one, and either way closing the final handle is what makes it collectable
     fn close_handle(&self, attrs: &mut InodeAttributes) {
         attrs.open_file_handles = attrs.open_file_handles.saturating_sub(1);
-        self.write_inode(attrs);
+        // A close cannot usefully fail. If the count cannot be recorded, on a full backing
+        // store, the inode is at worst kept past its last handle rather than lost
+        if let Err(error) = self.try_write_inode(attrs) {
+            warn!(
+                "Not recording a closed handle of inode {}: {error}",
+                attrs.inode
+            );
+        }
         self.gc_inode(attrs);
     }
 
@@ -939,7 +1021,22 @@ impl Filesystem for SimpleFS {
 
         fs::create_dir_all(Path::new(&self.data_dir).join("inodes")).unwrap();
         fs::create_dir_all(Path::new(&self.data_dir).join("contents")).unwrap();
-        if self.get_inode(INodeNo::ROOT).is_err() {
+        // Only a missing root means an empty filesystem. One that is there but unreadable holds
+        // a tree this version cannot read, and starting afresh would write over it
+        let root = self.get_inode(INodeNo::ROOT);
+        if let Err(error) = root {
+            if error != Errno::ENOENT {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{} holds a filesystem in a format this version cannot read; \
+                         use another --data-dir",
+                        self.data_dir
+                    ),
+                ));
+            }
+        }
+        if root.is_err() {
             // Initialize with empty filesystem
             let now = time_now();
             let root = InodeAttributes {
@@ -963,6 +1060,8 @@ impl Filesystem for SimpleFS {
             let mut entries = BTreeMap::new();
             entries.insert(b".".to_vec(), (INodeNo::ROOT.0, FileKind::Directory));
             self.write_directory_content(INodeNo::ROOT, &entries);
+        } else {
+            self.reconcile_directory_link_counts()?;
         }
         Ok(())
     }
@@ -1045,6 +1144,16 @@ impl Filesystem for SimpleFS {
             return;
         }
 
+        // Without a killpriv capability the kernel clears suid and sgid itself, by folding the
+        // cleared mode into the chown or truncate that calls for it. That mode is the kernel's
+        // own calculation rather than a chmod the caller asked for, so it is checked only as
+        // part of the change it came with, and applied alongside it
+        let (mode, cleared_mode) = if uid.is_some() || gid.is_some() || size.is_some() {
+            (None, mode)
+        } else {
+            (mode, None)
+        };
+
         if let Some(mode) = mode {
             debug!("chmod() called with {ino:?}, {mode:o}");
             #[cfg(target_os = "freebsd")]
@@ -1062,7 +1171,15 @@ impl Filesystem for SimpleFS {
                 reply.error(Errno::EPERM);
                 return;
             }
-            if !caller_keeps_privileges(_req) && caller_outside_group(_req, attrs.gid) {
+            // Without caller ids the mount is idmapped and so has default_permissions, under
+            // which the kernel's setattr_prepare() has already dropped sgid from the mode if the
+            // caller may not set it. Judging again here, with no caller to judge, would drop it
+            // from everyone's chmod, root's included
+            let kernel_decided = _req.uid().is_none();
+            if !kernel_decided
+                && !caller_keeps_privileges(_req)
+                && caller_outside_group(_req, attrs.gid)
+            {
                 // If SGID is set and the file belongs to a group that the caller is not part of
                 // then the SGID bit is suppose to be cleared during chmod
                 attrs.mode = (mode & !libc::S_ISGID as u32) as u16;
@@ -1078,8 +1195,12 @@ impl Filesystem for SimpleFS {
         if uid.is_some() || gid.is_some() {
             debug!("chown() called with {ino:?} {uid:?} {gid:?}");
             if let Some(gid) = gid {
-                // Non-root users can only change gid to a group they're in
-                if !caller_is_root(_req) && !get_groups(_req.pid()).contains(&gid) {
+                // Non-root users can only change gid to a group they're in, which as in Linux's
+                // in_group_p() includes the one they act as
+                if !caller_is_root(_req)
+                    && _req.gid() != Some(gid)
+                    && !get_groups(_req.pid()).contains(&gid)
+                {
                     reply.error(Errno::EPERM);
                     return;
                 }
@@ -1111,6 +1232,9 @@ impl Filesystem for SimpleFS {
             if let Some(gid) = gid {
                 attrs.gid = gid;
             }
+            if let Some(mode) = cleared_mode {
+                attrs.mode = mode as u16;
+            }
             attrs.last_metadata_changed = time_now();
             self.write_inode(&attrs);
             reply.attr(&Duration::new(0, 0), &self.file_attr(attrs));
@@ -1119,23 +1243,29 @@ impl Filesystem for SimpleFS {
 
         if let Some(size) = size {
             debug!("truncate() called with {ino:?} {size:?}");
-            if let Some(handle) = fh {
-                // If the file handle is available, check access locally.
-                // This is important as it preserves the semantic that a file handle opened
-                // with W_OK will never fail to truncate, even if the file has been subsequently
-                // chmod'ed
-                if Self::check_file_handle_write(handle.into()) {
-                    if let Err(error_code) = self.truncate(_req, ino, size, kill_suid_gid, false) {
-                        reply.error(error_code);
-                        return;
-                    }
-                } else {
+            // If the file handle is available, check access locally.
+            // This is important as it preserves the semantic that a file handle opened
+            // with W_OK will never fail to truncate, even if the file has been subsequently
+            // chmod'ed
+            let enforce_access = match fh {
+                Some(handle) if Self::check_file_handle_write(handle.into()) => false,
+                Some(_) => {
                     reply.error(Errno::EACCES);
                     return;
                 }
-            } else if let Err(error_code) = self.truncate(_req, ino, size, kill_suid_gid, true) {
-                reply.error(error_code);
-                return;
+                None => true,
+            };
+            // The truncate writes the inode back itself, so carry on from what it wrote
+            attrs = match self.truncate(_req, ino, size, kill_suid_gid, enforce_access) {
+                Ok(attrs) => attrs,
+                Err(error_code) => {
+                    reply.error(error_code);
+                    return;
+                }
+            };
+            if let Some(mode) = cleared_mode {
+                attrs.mode = mode as u16;
+                self.write_inode(&attrs);
             }
         }
 
@@ -1358,14 +1488,21 @@ impl Filesystem for SimpleFS {
         let now = time_now();
         parent_attrs.last_modified = now;
         parent_attrs.last_metadata_changed = now;
+        // The new directory's ".." is a link to the parent
+        parent_attrs.hardlinks += 1;
         self.write_inode(&parent_attrs);
 
         if !caller_is_root(_req) {
             mode &= !(libc::S_ISUID | libc::S_ISGID) as u32;
         }
-        if parent_attrs.mode & libc::S_ISGID as u16 != 0 {
-            mode |= libc::S_ISGID as u32;
-        }
+        // A directory inherits sgid from its parent so that what is created inside keeps the
+        // parent's group. That is not a privilege the caller asked for, so it is added after
+        // creation_mode() has decided which of the caller's bits to keep
+        let inherited = if parent_attrs.mode & libc::S_ISGID as u16 != 0 {
+            libc::S_ISGID as u16
+        } else {
+            0
+        };
 
         let inode = self.allocate_next_inode();
         let attrs = InodeAttributes {
@@ -1377,7 +1514,7 @@ impl Filesystem for SimpleFS {
             last_metadata_changed: now,
             created: now,
             kind: FileKind::Directory,
-            mode: self.creation_mode(mode),
+            mode: self.creation_mode(mode) | inherited,
             hardlinks: 2, // Directories start with link count of 2, since they have a self link
             uid: owner.uid,
             gid: creation_gid(&parent_attrs, owner.gid),
@@ -1519,6 +1656,8 @@ impl Filesystem for SimpleFS {
         let now = time_now();
         parent_attrs.last_metadata_changed = now;
         parent_attrs.last_modified = now;
+        // Removing the directory removes its ".." link to the parent
+        parent_attrs.hardlinks -= 1;
         self.write_inode(&parent_attrs);
 
         attrs.hardlinks = 0;
@@ -1754,6 +1893,25 @@ impl Filesystem for SimpleFS {
             );
             self.write_directory_content(parent, &entries);
 
+            // Each directory's ".." is a link to its parent, so swapping a directory with a
+            // non-directory across two parents moves one link between them
+            if parent != newparent {
+                match (
+                    inode_attrs.kind == FileKind::Directory,
+                    new_inode_attrs.kind == FileKind::Directory,
+                ) {
+                    (true, false) => {
+                        parent_attrs.hardlinks -= 1;
+                        new_parent_attrs.hardlinks += 1;
+                    }
+                    (false, true) => {
+                        parent_attrs.hardlinks += 1;
+                        new_parent_attrs.hardlinks -= 1;
+                    }
+                    _ => {}
+                }
+            }
+
             let now = time_now();
             parent_attrs.last_metadata_changed = now;
             parent_attrs.last_modified = now;
@@ -1817,12 +1975,14 @@ impl Filesystem for SimpleFS {
         let now = time_now();
 
         // If target already exists decrement its hardlink count
+        let mut replaced_directory = false;
         if let Ok(mut existing_inode_attrs) = self.lookup_name(newparent, newname) {
             let mut entries = self.get_directory_content(newparent).unwrap();
             entries.remove(newname.as_bytes());
             self.write_directory_content(newparent, &entries);
 
             if existing_inode_attrs.kind == FileKind::Directory {
+                replaced_directory = true;
                 existing_inode_attrs.hardlinks = 0;
             } else {
                 existing_inode_attrs.hardlinks -= 1;
@@ -1878,6 +2038,24 @@ impl Filesystem for SimpleFS {
             (inode_attrs.inode, inode_attrs.kind),
         );
         self.write_directory_content(newparent, &entries);
+
+        // Each directory's ".." is a link to its parent, so moving one out of a parent or
+        // replacing one changes the parents' counts. Within one directory parent_attrs and
+        // new_parent_attrs are two copies of the same inode, so both get the net change
+        if parent == newparent {
+            if replaced_directory {
+                parent_attrs.hardlinks -= 1;
+                new_parent_attrs.hardlinks -= 1;
+            }
+        } else {
+            if inode_attrs.kind == FileKind::Directory {
+                parent_attrs.hardlinks -= 1;
+                new_parent_attrs.hardlinks += 1;
+            }
+            if replaced_directory {
+                new_parent_attrs.hardlinks -= 1;
+            }
+        }
 
         parent_attrs.last_metadata_changed = now;
         parent_attrs.last_modified = now;
@@ -2016,11 +2194,16 @@ impl Filesystem for SimpleFS {
         match File::open(path) {
             Ok(file) => {
                 let file_size = file.metadata().unwrap().len();
-                // Could underflow if file length is less than local_start
-                let read_size = min(size, file_size.saturating_sub(offset as u64) as u32);
+                // Compared as u64: what remains of a large file need not fit the request's u32
+                let read_size = min(u64::from(size), file_size.saturating_sub(offset)) as u32;
 
                 let mut buffer = vec![0; read_size as usize];
-                file.read_exact_at(&mut buffer, offset as u64).unwrap();
+                // The file can shrink between the size check and the read, under a truncate on
+                // another thread
+                if let Err(error) = file.read_exact_at(&mut buffer, offset) {
+                    reply.error(error.into());
+                    return;
+                }
                 // A reader that asked for O_NOATIME wants to leave no trace, and a read
                 // request carries the flag, so it can be honored here. The flag is Linux's;
                 // neither macOS nor FreeBSD defines it
@@ -2059,6 +2242,18 @@ impl Filesystem for SimpleFS {
             return;
         }
 
+        // open() refuses to open an append-only file for writing without O_APPEND, but nothing
+        // stops the caller clearing O_APPEND with fcntl() afterwards: the kernel would refuse
+        // that for a file it knew to be append-only, and does not know this one is. So what
+        // the flag protects - the data already written - is checked here instead
+        if self
+            .get_inode(ino)
+            .is_ok_and(|attrs| attrs.is_append_only() && offset < attrs.size)
+        {
+            reply.error(Errno::EPERM);
+            return;
+        }
+
         let path = self.content_path(ino);
         match OpenOptions::new().write(true).open(path) {
             Ok(mut file) => {
@@ -2071,8 +2266,15 @@ impl Filesystem for SimpleFS {
                     return;
                 };
 
-                file.seek(SeekFrom::Start(offset)).unwrap();
-                file.write_all(data).unwrap();
+                // A full or failing backing store is the caller's error to see, not a reason to
+                // bring the filesystem down
+                if let Err(error) = file
+                    .seek(SeekFrom::Start(offset))
+                    .and_then(|_| file.write_all(data))
+                {
+                    reply.error(error.into());
+                    return;
+                }
                 // Release the descriptor before opening the inode. Near RLIMIT_NOFILE this write
                 // may hold the last one, and get_inode() reports the resulting EMFILE as ENOENT,
                 // which would fail a write whose data already landed.
@@ -2101,7 +2303,11 @@ impl Filesystem for SimpleFS {
                     clear_suid_sgid(&mut attrs, req, Privilege::KnownLacking);
                 }
                 clear_file_capabilities(&mut attrs);
-                self.write_inode(&attrs);
+                // The data can fill the backing store, leaving no room to record its new size
+                if let Err(error) = self.try_write_inode(&attrs) {
+                    reply.error(error.into());
+                    return;
+                }
 
                 reply.written(data.len() as u32);
             }
@@ -2335,12 +2541,18 @@ impl Filesystem for SimpleFS {
             // an unprivileged user returns EPERM without ever reaching this filesystem. So
             // this one key is removable by anyone: doing so only ever takes privilege away.
             // Setting it still needs root, as it does for any other `security.*` key
-            if key.as_bytes() != b"security.capability" {
-                if let Err(error) = xattr_access_check(key.as_bytes(), libc::W_OK, &attrs, request)
-                {
-                    reply.error(error);
-                    return;
-                }
+            //
+            // An immutable inode still refuses it: nothing can write, chown or truncate one, so
+            // no removal on such an operation's behalf can be pending. An append-only one cannot
+            // refuse, since appending to it is exactly such an operation
+            let check = if key.as_bytes() == b"security.capability" {
+                attrs.check_writable()
+            } else {
+                xattr_access_check(key.as_bytes(), libc::W_OK, &attrs, request)
+            };
+            if let Err(error) = check {
+                reply.error(error);
+                return;
             }
 
             if attrs.xattrs.remove(key.as_bytes()).is_none() {
@@ -2831,7 +3043,10 @@ impl Filesystem for SimpleFS {
                 let read_size = min(size, file_size.saturating_sub(src_offset));
 
                 let mut data = vec![0; read_size as usize];
-                file.read_exact_at(&mut data, src_offset).unwrap();
+                if let Err(error) = file.read_exact_at(&mut data, src_offset) {
+                    reply.error(error.into());
+                    return;
+                }
                 // Copying reads the source, and Linux moves its atime accordingly
                 if let Ok(mut src_attrs) = self.get_inode(src_inode) {
                     self.touch_atime(&mut src_attrs);
@@ -2840,8 +3055,13 @@ impl Filesystem for SimpleFS {
                 let dest_path = self.content_path(dest_inode);
                 match OpenOptions::new().write(true).open(dest_path) {
                     Ok(mut file) => {
-                        file.seek(SeekFrom::Start(dest_offset)).unwrap();
-                        file.write_all(&data).unwrap();
+                        if let Err(error) = file
+                            .seek(SeekFrom::Start(dest_offset))
+                            .and_then(|_| file.write_all(&data))
+                        {
+                            reply.error(error.into());
+                            return;
+                        }
 
                         let mut attrs = self.get_inode(dest_inode).unwrap();
                         let now = time_now();
@@ -2861,7 +3081,10 @@ impl Filesystem for SimpleFS {
                         if self.killpriv_negotiated {
                             clear_privileges_unprompted(&mut attrs, _req);
                         }
-                        self.write_inode(&attrs);
+                        if let Err(error) = self.try_write_inode(&attrs) {
+                            reply.error(error.into());
+                            return;
+                        }
 
                         reply.written(data.len() as u32);
                     }
@@ -2934,23 +3157,29 @@ fn as_file_kind(mut mode: u32) -> FileKind {
     unimplemented!("{mode}");
 }
 
-/// Whether the caller holds `CAP_FSETID`, and so keeps suid and sgid on a file it modifies.
+/// Whether the caller holds `CAP_FSETID` over a file, and so keeps its suid and sgid when
+/// modifying it.
 ///
 /// Read from the caller's effective capability set rather than guessed at from its uid, so that
 /// a root process which dropped the capability is treated as the unprivileged caller it is.
+/// As in the kernel's `capable_wrt_inode_uidgid()`, the capability counts only if the file's
+/// owner and group are mapped in the caller's user namespace: root in a namespace of its own,
+/// which holds every capability there, has none over files owned by ids outside it.
 /// Falls back to the uid where the capability set cannot be read, which is all a request alone
 /// would have supported
-fn has_fsetid(pid: u32, uid: Option<u32>) -> bool {
+fn has_fsetid(req: &Request, attr: &InodeAttributes) -> bool {
     // From linux/capability.h; the libc crate does not export the capability numbers
     const CAP_FSETID: u32 = 4;
 
     if cfg!(target_os = "linux") {
+        let pid = req.pid();
         let path = format!("/proc/{pid}/task/{pid}/status");
         if let Ok(file) = File::open(path) {
             for line in BufReader::new(file).lines().map_while(Result::ok) {
                 if let Some(caps) = line.strip_prefix("CapEff:") {
                     if let Ok(caps) = u64::from_str_radix(caps.trim(), 16) {
-                        return caps & (1 << CAP_FSETID) != 0;
+                        return caps & (1 << CAP_FSETID) != 0
+                            && owner_mapped_for(pid, attr.uid, attr.gid);
                     }
                 }
             }
@@ -2959,20 +3188,51 @@ fn has_fsetid(pid: u32, uid: Option<u32>) -> bool {
 
     // Reached only where the capability set could not be read. An unknown caller cannot be
     // shown to hold the capability, and privileges that cannot be shown to be earned go
-    uid.is_some_and(|uid| uid == 0)
+    req.uid().is_some_and(|uid| uid == 0)
 }
 
+/// Whether `uid` and `gid`, as this filesystem sees them, are mapped in the user namespace of
+/// the task `pid`. A task in this process's own namespace sees every id this process does.
+/// Otherwise its maps are read from here, where each line is "inside outside count" with the
+/// outside ids in this process's terms. A map that cannot be read maps nothing
+fn owner_mapped_for(pid: u32, uid: u32, gid: u32) -> bool {
+    let namespace = |path: &str| fs::read_link(path).ok();
+    let theirs = namespace(&format!("/proc/{pid}/task/{pid}/ns/user"));
+    if theirs.is_some() && theirs == namespace("/proc/self/ns/user") {
+        return true;
+    }
+    let maps = |which: &str, id: u32| {
+        fs::read_to_string(format!("/proc/{pid}/task/{pid}/{which}_map")).is_ok_and(|map| {
+            map.lines().any(|line| {
+                let mut fields = line.split_whitespace().map(str::parse::<u64>);
+                match (fields.next(), fields.next(), fields.next()) {
+                    (Some(Ok(_)), Some(Ok(outside)), Some(Ok(count))) => {
+                        (outside..outside.saturating_add(count)).contains(&u64::from(id))
+                    }
+                    _ => false,
+                }
+            })
+        })
+    };
+    maps("uid", uid) && maps("gid", gid)
+}
+
+/// The caller's supplementary groups.
+///
+/// None are known for a caller this process cannot see in `/proc`: one outside its pid
+/// namespace, which the kernel reports as pid 0, or one that has already exited. Every caller
+/// treats an unknown group as one the caller is not in, which refuses rather than grants
 fn get_groups(pid: u32) -> Vec<u32> {
     if cfg!(target_os = "linux") {
         let path = format!("/proc/{pid}/task/{pid}/status");
-        let file = File::open(path).unwrap();
-        for line in BufReader::new(file).lines() {
-            let line = line.unwrap();
-            if line.starts_with("Groups:") {
-                return line["Groups: ".len()..]
-                    .split(' ')
-                    .filter(|x| !x.trim().is_empty())
-                    .map(|x| x.parse::<u32>().unwrap())
+        let Ok(file) = File::open(path) else {
+            return Vec::new();
+        };
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
+            if let Some(groups) = line.strip_prefix("Groups:") {
+                return groups
+                    .split_whitespace()
+                    .filter_map(|group| group.parse::<u32>().ok())
                     .collect();
             }
         }
@@ -3125,6 +3385,7 @@ fn main() {
             std::process::exit(2);
         } else {
             error!("{e}");
+            std::process::exit(1);
         }
     }
 }
