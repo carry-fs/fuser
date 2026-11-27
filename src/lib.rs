@@ -693,6 +693,15 @@ pub trait Filesystem: Send + Sync + 'static {
     /// once the session has let go of it.
     fn destroy(&self) {}
 
+    /// Called on `FUSE_DESTROY`, just before [`Self::destroy`] and under the same guarantee
+    /// that no other method runs.
+    ///
+    /// `destroy` cannot tell whether it runs before the `FUSE_DESTROY` reply, while a
+    /// `fuseblk` mount still owns its device, or after the connection is gone, when the
+    /// device may already be released. This runs only in the first case, so it is where a
+    /// filesystem writes what must reach the device before `umount` returns.
+    fn before_destroy(&self) {}
+
     /// Look up a directory entry by name and get its attributes.
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         warn!("[Not Implemented] lookup(parent: {parent:#x?}, name {name:?})");

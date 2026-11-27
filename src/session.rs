@@ -141,10 +141,22 @@ impl<FS: Filesystem> FilesystemHolder<FS> {
     /// Waits for requests being dispatched to return, then calls `destroy` unless it
     /// already has been
     pub(crate) fn destroy(&self) {
+        self.destroy_inner(false);
+    }
+
+    /// `destroy` for `FUSE_DESTROY`, which calls `before_destroy` first
+    pub(crate) fn destroy_on_request(&self) {
+        self.destroy_inner(true);
+    }
+
+    fn destroy_inner(&self, requested: bool) {
         let mut destroyed = self.destroyed.write();
         if !*destroyed {
             *destroyed = true;
             if let Some(fs) = &self.fs {
+                if requested {
+                    fs.before_destroy();
+                }
                 fs.destroy();
             }
         }
@@ -700,7 +712,7 @@ impl<FS: Filesystem> SessionEventLoop<FS> {
                                 // exists first, so that a panic in destroy() still sends EIO
                                 // rather than leaving umount waiting
                                 let reply: ReplyEmpty = req.reply();
-                                self.filesystem.destroy();
+                                self.filesystem.destroy_on_request();
                                 reply.ok();
                                 return Ok(());
                             } else {
@@ -2325,6 +2337,9 @@ mod test {
         fn forget(&self, _req: &Request, _ino: crate::INodeNo, _nlookup: u64) {
             self.events.lock().unwrap().push("forget");
         }
+        fn before_destroy(&self) {
+            self.events.lock().unwrap().push("before_destroy");
+        }
         fn destroy(&self) {
             self.events.lock().unwrap().push("destroy");
         }
@@ -2384,6 +2399,26 @@ mod test {
         let reply_unique = u64::from_ne_bytes(reply[8..16].try_into().unwrap());
         assert_eq!((error, reply_unique), (-libc::EIO, 8));
         assert_eq!(*events.lock().unwrap(), vec!["destroy"]);
+    }
+
+    /// FUSE_DESTROY calls before_destroy() and then destroy(), both before its reply. A
+    /// session that ends without one calls only destroy(), as the test above shows
+    #[test]
+    fn destroy_request_calls_before_destroy_first() {
+        use std::io::Read;
+
+        let (se, kernel, events, _release) = order_fs_session();
+        let destroy = raw_request(abi::fuse_opcode::FUSE_DESTROY, 4, &[]);
+        (&kernel).write_all(&destroy.0[..40]).unwrap();
+        se.event_loop().unwrap();
+        se.filesystem.destroy();
+
+        let mut reply = [0u8; 16];
+        (&kernel).read_exact(&mut reply).unwrap();
+        let error = i32::from_ne_bytes(reply[4..8].try_into().unwrap());
+        let reply_unique = u64::from_ne_bytes(reply[8..16].try_into().unwrap());
+        assert_eq!((error, reply_unique), (0, 4));
+        assert_eq!(*events.lock().unwrap(), vec!["before_destroy", "destroy"]);
     }
 
     /// destroy() waits for a request another worker is still handling to return
